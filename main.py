@@ -35,6 +35,14 @@ HEADER_ALIASES = {
 }
 
 
+class TorobAccessBlockedError(RuntimeError):
+    """Raised when Torob refuses or rate-limits API access."""
+
+    def __init__(self, message: str, partial_result: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.partial_result = partial_result
+
+
 def normalize_text(value: Any) -> str:
     text = str(value or "").translate(DIGIT_TRANSLATION)
     text = (
@@ -94,7 +102,12 @@ def get_json(url: str, params: dict[str, Any], retries: int = 3) -> dict[str, An
                 headers=HEADERS,
                 timeout=(10, 30),
             )
-            if response.status_code in (429, 500, 502, 503, 504):
+            if response.status_code in (403, 429, 490):
+                raise TorobAccessBlockedError(
+                    f"ترب دسترسی را محدود یا رد کرد (HTTP {response.status_code}). "
+                    "برای جلوگیری از ارسال درخواست‌های بی‌فایده، پردازش متوقف شد."
+                )
+            if response.status_code in (500, 502, 503, 504):
                 raise requests.HTTPError(
                     f"Torob returned HTTP {response.status_code}",
                     response=response,
@@ -316,10 +329,59 @@ def process_row(
             base["match_status"] += "؛ قیمت ثبت نشده"
         return base
 
+    except TorobAccessBlockedError:
+        raise
     except Exception as exc:
         base["match_status"] = "خطا"
         base["error"] = str(exc)
         return base
+
+
+def make_base_result(row: dict[str, str], query_column: str) -> dict[str, Any]:
+    id_column = find_column(row, HEADER_ALIASES["product_id"])
+    name_column = find_column(row, HEADER_ALIASES["product_name"])
+    product_id = (row.get(id_column) or "").strip() if id_column else ""
+    product_name = (row.get(name_column) or "").strip() if name_column else ""
+    query = (row.get(query_column) or "").strip()
+    if not product_name:
+        product_name = query
+    return {
+        "product_id": product_id,
+        "product_name": product_name,
+        "search_query": query,
+        "torob_title": "",
+        "min_price_toman": "",
+        "seller_count": "",
+        "torob_url": "",
+        "match_score": 0,
+        "match_status": "",
+        "error": "",
+    }
+
+
+def result_key(row: dict[str, Any]) -> tuple[str, str]:
+    product_id = str(row.get("product_id") or "").strip()
+    query = normalize_text(row.get("search_query") or row.get("product_name") or "")
+    return product_id, query
+
+
+def is_completed_result(row: dict[str, Any]) -> bool:
+    status = str(row.get("match_status") or "").strip()
+    error = str(row.get("error") or "").strip()
+    return bool(status) and not error and status != "خطا"
+
+
+def load_existing_output(path: Path) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    last_error: Exception | None = None
+    for encoding in ("utf-8-sig", "cp1256"):
+        try:
+            with path.open("r", newline="", encoding=encoding) as file:
+                return [dict(row) for row in csv.DictReader(file)]
+        except UnicodeDecodeError as exc:
+            last_error = exc
+    raise ValueError(f"امکان خواندن خروجی قبلی وجود ندارد: {last_error}")
 
 
 def write_output(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -343,10 +405,12 @@ def write_output(path: Path, rows: list[dict[str, Any]]) -> None:
     )
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8-sig") as file:
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    with temporary_path.open("w", newline="", encoding="utf-8-sig") as file:
         writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    temporary_path.replace(path)
 
 
 def main() -> int:
@@ -358,7 +422,12 @@ def main() -> int:
     parser.add_argument("--query-column", help="نام ستون عبارت جست‌وجو")
     parser.add_argument("--size", type=int, default=24, help="تعداد نتایج بررسی‌شده برای هر عبارت (پیش‌فرض: 24)")
     parser.add_argument("--min-score", type=int, default=75, help="حداقل امتیاز تطبیق برای علامت‌گذاری نتیجه مناسب")
-    parser.add_argument("--delay", type=float, default=1.0, help="فاصله درخواست‌ها بر حسب ثانیه")
+    parser.add_argument("--delay", type=float, default=2.0, help="فاصله درخواست‌ها بر حسب ثانیه (پیش‌فرض: 2)")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="نتایج کامل فایل خروجی قبلی را نگه دار و فقط ردیف‌های خطادار/باقی‌مانده را دوباره بررسی کن",
+    )
     args = parser.parse_args()
 
     if not 1 <= args.size <= 50:
@@ -382,28 +451,74 @@ def main() -> int:
         return 0
 
     print(f"{len(rows)} محصول خوانده شد. ستون جست‌وجو: {query_column}")
+
+    previous_by_key: dict[tuple[str, str], dict[str, str]] = {}
+    if args.resume:
+        try:
+            previous_rows = load_existing_output(output_path)
+        except Exception as exc:
+            print(f"خطا در خواندن خروجی قبلی: {exc}", file=sys.stderr)
+            return 1
+        for previous in previous_rows:
+            key = result_key(previous)
+            if key != ("", ""):
+                previous_by_key[key] = previous
+        print(f"{len(previous_rows)} ردیف از خروجی قبلی خوانده شد؛ نتایج کامل حفظ می‌شوند.")
+
     output_rows: list[dict[str, Any]] = []
     cache: dict[str, dict[str, Any]] = {}
+    stopped_by_torob = False
+    processed_now = 0
 
     for index, row in enumerate(rows, start=1):
         query = (row.get(query_column) or "").strip()
         cache_key = normalize_text(query)
+        key = result_key(make_base_result(row, query_column))
+
+        previous = previous_by_key.get(key)
+        if args.resume and previous and is_completed_result(previous):
+            result = dict(previous)
+            output_rows.append(result)
+            if cache_key:
+                cache[cache_key] = dict(result)
+            print(f"[{index}/{len(rows)}] {query or '(بدون عبارت)'} -> نتیجه قبلی حفظ شد")
+            continue
 
         if cache_key and cache_key in cache:
             result = dict(cache[cache_key])
-            id_column = find_column(row, HEADER_ALIASES["product_id"])
-            name_column = find_column(row, HEADER_ALIASES["product_name"])
-            result["product_id"] = (row.get(id_column) or "").strip() if id_column else ""
-            result["product_name"] = (
-                (row.get(name_column) or "").strip() if name_column else query
-            )
+            base = make_base_result(row, query_column)
+            result["product_id"] = base["product_id"]
+            result["product_name"] = base["product_name"]
             result["search_query"] = query
         else:
-            result = process_row(row, query_column, args.size, args.min_score)
+            try:
+                result = process_row(row, query_column, args.size, args.min_score)
+            except TorobAccessBlockedError as exc:
+                result = exc.partial_result or make_base_result(row, query_column)
+                if not result.get("match_status"):
+                    result["match_status"] = "توقف به‌دلیل محدودیت دسترسی ترب"
+                result["error"] = str(exc)
+                output_rows.append(result)
+                try:
+                    write_output(output_path, output_rows)
+                except OSError as write_exc:
+                    print(f"خطا در ذخیره خروجی موقت: {write_exc}", file=sys.stderr)
+                    return 1
+                print(f"[{index}/{len(rows)}] {query or '(بدون عبارت)'} -> محدودیت دسترسی ترب")
+                print("پردازش متوقف شد؛ نتایج تا این لحظه ذخیره شدند.")
+                stopped_by_torob = True
+                break
             if cache_key:
                 cache[cache_key] = dict(result)
 
         output_rows.append(result)
+        processed_now += 1
+        try:
+            write_output(output_path, output_rows)
+        except OSError as exc:
+            print(f"خطا در ذخیره خروجی موقت: {exc}", file=sys.stderr)
+            return 1
+
         print(
             f"[{index}/{len(rows)}] {query or '(بدون عبارت)'}"
             f" -> {result['match_status']}"
@@ -417,10 +532,14 @@ def main() -> int:
         print(f"خطا در ذخیره خروجی: {exc}", file=sys.stderr)
         return 1
 
-    matched = sum(1 for row in output_rows if row["torob_title"])
-    print(f"\nتمام شد: {matched} از {len(rows)} محصول نتیجه داشتند.")
+    matched = sum(1 for row in output_rows if row.get("torob_title"))
+    print(f"\nنتیجه‌دار: {matched} از {len(output_rows)} ردیف خروجی.")
+    print(f"در این اجرا پردازش/ثبت شد: {processed_now} ردیف.")
     print(f"فایل خروجی: {output_path.resolve()}")
-    print("قیمت‌ها بر حسب تومان هستند. موارد نیازمند بررسی را قبل از تغییر قیمت کنترل کن.")
+    if stopped_by_torob:
+        print("برای ادامه بعد از رفع محدودیت ترب، همین دستور را با --resume دوباره اجرا کن.")
+    else:
+        print("قیمت‌ها بر حسب تومان هستند. موارد نیازمند بررسی را قبل از تغییر قیمت کنترل کن.")
     return 0
 
 
