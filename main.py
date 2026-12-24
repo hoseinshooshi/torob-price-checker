@@ -308,12 +308,11 @@ def process_row(
         title = str(best.get("name1") or best.get("name2") or "").strip()
         prk = str(best.get("random_key") or best.get("prk") or "").strip()
         price = parse_number(best.get("price"))
-        sellers = count_sellers(prk, best.get("shop_text"))
 
         base.update({
             "torob_title": title,
             "min_price_toman": price if price is not None else "",
-            "seller_count": sellers if sellers is not None else "",
+            "seller_count": "",
             "torob_url": torob_product_url(best),
             "match_score": score,
         })
@@ -327,6 +326,15 @@ def process_row(
 
         if price is None:
             base["match_status"] += "؛ قیمت ثبت نشده"
+
+        try:
+            sellers = count_sellers(prk, best.get("shop_text"))
+            base["seller_count"] = sellers if sellers is not None else ""
+        except TorobAccessBlockedError as exc:
+            base["match_status"] += "؛ دریافت تعداد فروشندگان متوقف شد"
+            base["error"] = str(exc)
+            raise TorobAccessBlockedError(str(exc), partial_result=base) from exc
+
         return base
 
     except TorobAccessBlockedError:
@@ -466,6 +474,12 @@ def main() -> int:
         print(f"{len(previous_rows)} ردیف از خروجی قبلی خوانده شد؛ نتایج کامل حفظ می‌شوند.")
 
     output_rows: list[dict[str, Any]] = []
+    if args.resume:
+        for input_row in rows:
+            previous = previous_by_key.get(result_key(make_base_result(input_row, query_column)))
+            if previous and is_completed_result(previous):
+                output_rows.append(dict(previous))
+
     cache: dict[str, dict[str, Any]] = {}
     stopped_by_torob = False
     processed_now = 0
@@ -477,10 +491,8 @@ def main() -> int:
 
         previous = previous_by_key.get(key)
         if args.resume and previous and is_completed_result(previous):
-            result = dict(previous)
-            output_rows.append(result)
             if cache_key:
-                cache[cache_key] = dict(result)
+                cache[cache_key] = dict(previous)
             print(f"[{index}/{len(rows)}] {query or '(بدون عبارت)'} -> نتیجه قبلی حفظ شد")
             continue
 
